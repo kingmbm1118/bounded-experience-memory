@@ -1,0 +1,2 @@
+grid_points,sweep_traces,deployed_p_at_1_full,deployed_p_at_1_test,tuned_p_at_1_test,deployed_p_at_1_tune,best_p_at_1_tune,median_p_at_1_tune,q1_p_at_1_tune,q3_p_at_1_tune,worst_p_at_1_tune,beat_deployed,within_002_of_best,tuned_weights
+286,400,0.972,0.778,0.935,0.788,0.923,0.691,0.569,0.787,0.387,69,1,alpha=0.6 beta=0.0 gamma=0.4 eta=0.0

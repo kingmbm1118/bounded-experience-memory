@@ -1,0 +1,4 @@
+level,signatures,states,edges,purity,traces_per_signature,states_vs_strict
+strict,144,11009,30886,1.0,138.9,1.0
+standard,24,7949,27216,1.0,833.3,1.38
+aggressive,2,5589,19502,0.0855,10000.0,1.97
