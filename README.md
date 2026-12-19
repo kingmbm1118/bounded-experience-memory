@@ -54,6 +54,7 @@ figures/             vector PDF and 300 dpi PNG
 ```bash
 python test_tracegraph.py          # correctness first
 python bench.py --csv results.csv
+python context_config.py           # Table 2 with the context-term grids
 python sketch_error.py --csv sketch_results.csv
 python hashing_defect.py
 python complexity.py
