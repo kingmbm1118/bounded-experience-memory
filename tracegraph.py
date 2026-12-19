@@ -243,10 +243,12 @@ class IncrementalDAWG(_Base):
 
     def _clone(self, parent: State, sym: str, old: State) -> State:
         self.n_clones += 1
-        # The original is not modified and stays reachable from its other
-        # parents, so it keeps its place in the register. Removing it here was a
-        # defect: it left an unregistered state that a later equivalent state
-        # could duplicate, breaking minimality.
+        # When the original keeps another parent it stays reachable and keeps
+        # its place in the register; removing it there was a defect that broke
+        # minimality. When this parent was its only one, it is now unreachable,
+        # and keeping it registered was the opposite defect: dead states and
+        # everything below them stayed alive through the register, so memory
+        # grew with the number of insertions. `_release` handles both cases.
         new = State()
         new.trans = dict(old.trans)
         new.final = old.final
@@ -254,19 +256,30 @@ class IncrementalDAWG(_Base):
             t.indeg += 1
         parent.trans[sym] = new
         new.indeg += 1
-        old.indeg -= 1
+        self._release(old)
         return new
+
+    def _release(self, state: State) -> None:
+        """Drop one parent reference; free the state once none remain."""
+        stack = [state]
+        while stack:
+            s = stack.pop()
+            s.indeg -= 1
+            if s.indeg > 0:
+                continue
+            sig = s.signature()
+            if self.register.get(sig) is s:
+                del self.register[sig]
+            stack.extend(s.trans.values())
 
     def _replace_or_register(self, parent: State, sym: str, child: State) -> None:
         self.n_register_probes += 1
         sig = child.signature()
         twin = self.register.get(sig)
         if twin is not None and twin is not child:
-            for t in child.trans.values():
-                t.indeg -= 1
             parent.trans[sym] = twin
             twin.indeg += 1
-            child.indeg -= 1
+            self._release(child)
             self.n_merges += 1
         else:
             self.register[sig] = child

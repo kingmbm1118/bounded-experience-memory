@@ -177,3 +177,48 @@ def exact_counts(stream: Iterable[Trace]) -> Dict[Tuple[str, ...], int]:
         k = tuple(t)
         out[k] = out.get(k, 0) + 1
     return out
+
+
+class BloomFilter:
+    """Fixed-size set membership with a one-sided error: no false negatives.
+
+    The store uses it for one relation, which corrections have been applied in
+    which failure context. With m bits, k hash functions and n inserted keys the
+    false-positive rate is about (1 - exp(-k n / m)) ** k, and the size is fixed
+    at construction, like the sketches beside it.
+    """
+
+    def __init__(self, bits: int = 1 << 17, hashes: int = 4, seed: int = 0):
+        bits = 1 << max(3, (bits - 1).bit_length())
+        self.bits = bits
+        self._shift = 64 - bits.bit_length() + 1
+        rng = random.Random(seed + 991)
+        self._hashes = [((rng.getrandbits(64) | 1), rng.getrandbits(64))
+                        for _ in range(hashes)]
+        self.array = bytearray(bits // 8)
+        self.n = 0
+
+    def _cells(self, key) -> List[int]:
+        x = int.from_bytes(
+            hashlib.blake2b(repr(tuple(key)).encode("utf-8"),
+                            digest_size=8).digest(), "big")
+        return [((a * x + b) & 0xFFFFFFFFFFFFFFFF) >> self._shift
+                for a, b in self._hashes]
+
+    def add(self, key) -> None:
+        new = False
+        for c in self._cells(key):
+            if not self.array[c >> 3] & (1 << (c & 7)):
+                new = True
+                self.array[c >> 3] |= 1 << (c & 7)
+        self.n += new
+
+    def __contains__(self, key) -> bool:
+        return all(self.array[c >> 3] & (1 << (c & 7)) for c in self._cells(key))
+
+    def fp_rate(self) -> float:
+        k = len(self._hashes)
+        return (1 - math.exp(-k * self.n / self.bits)) ** k
+
+    def footprint_bytes(self) -> int:
+        return len(self.array)

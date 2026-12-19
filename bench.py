@@ -31,16 +31,36 @@ import csv
 import random
 import time
 
+from sketch import BoundedStats
+from store import ExperienceStore
 from tracegraph import BatchDAWG, IncrementalDAWG, PER_EDGE, PTR, trace_bytes
 
+# Counters held per distinct trace by every exact structure: occurrences,
+# successes, failures and last use, the same four the sketches hold.
+COUNTERS = 4
+SKETCH_WIDTH = 2048
+SKETCH_DEPTH = 4
 
-def make_stream(n, seed=0, families=40, tail=0.15):
+
+REPAIRS = ["insert_element", "reconnect_flow", "add_namespace",
+           "add_history_ttl", "set_executable", "add_diagram_shape"]
+
+
+def make_stream(n, seed=0, families=40, tail=0.15, fit=0.7):
     """Execution traces with the redundancy real agent runs show.
 
     Most runs follow one of a small number of routine paths; a minority are
     one-off variants. `families` sets how many routines exist and `tail` how
     often a run deviates, so the redundancy of the workload is a knob rather
     than an assumption.
+
+    A routine is a step sequence ending in a failure signature. The correction
+    applied to it is drawn from the six repair actions of the deployed
+    framework: the routine's own fitting repair with probability `fit`, any of
+    the six otherwise. A fitting repair succeeds three times in four and any
+    other one time in four, and the outcome is the last symbol. A failure state
+    therefore has up to six outgoing corrections, so the failure-to-correction
+    query has a real fan-out to read.
     """
     rng = random.Random(seed)
     steps = ["analyse", "extract", "gateway", "sequence", "validate", "repair",
@@ -50,13 +70,16 @@ def make_stream(n, seed=0, families=40, tail=0.15):
     base = []
     for _ in range(families):
         body = [rng.choice(steps) for _ in range(rng.randint(4, 8))]
-        base.append(tuple(body + [rng.choice(errors), "repair", "ok"]))
+        base.append((body + [rng.choice(errors)], rng.choice(REPAIRS)))
     out = []
     for _ in range(n):
-        t = list(rng.choice(base))
+        prefix, fitting = rng.choice(base)
+        t = list(prefix)
         if rng.random() < tail:
             t.insert(rng.randrange(len(t)), rng.choice(steps))
-        out.append(tuple(t))
+        fix = fitting if rng.random() < fit else rng.choice(REPAIRS)
+        ok = rng.random() < (0.75 if fix == fitting else 0.25)
+        out.append(tuple(t + [fix, "ok" if ok else "fail"]))
     return out
 
 
@@ -97,20 +120,45 @@ class HashedTraces:
         k = tuple(trace)
         row = self.table.get(k)
         if row is None:
-            self.table[k] = [1, int(ok), int(not ok)]
+            self.table[k] = [1, int(ok), int(not ok), 0]
         else:
             row[0] += 1
             row[1 if ok else 2] += 1
 
     def footprint_bytes(self):
         # The key tuple, one table slot charged at the same rate as an
-        # automaton transition, and the three counters held against it.
+        # automaton transition, and the four counters held against it.
         return sum(trace_bytes(k) for k in self.table) + len(self.table) * (
-            PER_EDGE + 3 * PTR)
+            PER_EDGE + COUNTERS * PTR)
 
     def lookup_ops(self, trace):
         _ = self.table.get(tuple(trace))
         return 1        # one probe, whatever the repository holds
+
+
+class PrefixIndex:
+    """A second table keyed by the failure prefix, beside HashedTraces.
+
+    This is the strongest hash-based answer to the failure-to-correction query:
+    one probe reaches the prefix, and its entry lists the corrections that
+    followed it with their counters. Its cost is memory, one slot per distinct
+    prefix plus one per (prefix, correction) pair.
+    """
+
+    def __init__(self):
+        self.index = {}
+
+    def insert(self, trace, ok=True):
+        self.index.setdefault(tuple(trace[:-2]), set()).add(trace[-2])
+
+    def footprint_bytes(self):
+        pairs = sum(len(v) for v in self.index.values())
+        return (sum(trace_bytes(k) for k in self.index)
+                + len(self.index) * PER_EDGE
+                + pairs * (PER_EDGE + COUNTERS * PTR))
+
+    def prefix_ops(self, prefix):
+        return 1 + len(self.index.get(tuple(prefix), ()))   # probe, read list
 
 
 def dawg_lookup_ops(dawg, trace):
@@ -135,20 +183,19 @@ def dawg_prefix_ops(dawg, prefix):
     return ops + len(s.trans)          # fan-out at the failure state
 
 
-def run(sizes, seed=0, families=40, tail=0.15):
+def run(sizes, seed=0, families=40, tail=0.15, fit=0.7):
     rows = []
     for n in sizes:
-        stream = make_stream(n, seed=seed, families=families, tail=tail)
+        stream = make_stream(n, seed=seed, families=families, tail=tail, fit=fit)
         probes = [stream[i] for i in range(0, len(stream), max(1, len(stream)//50))][:50]
-        # A failure signature is the prefix up to and including the error
+        # The failure context is the trace up to and including the error
         # symbol; the corrections that followed it are what retrieval returns.
-        prefixes = [p[:len(p) - 2] for p in probes]
+        contexts = [p[:-2] for p in probes]
+        distinct = set(stream)
 
         base = StoredTraces()
-        t0 = time.perf_counter()
         for t in stream:
             base.insert(t)
-        base_insert = time.perf_counter() - t0
         base_ops = sum(base.lookup_ops(p) for p in probes) / len(probes)
 
         hsh = HashedTraces()
@@ -156,78 +203,111 @@ def run(sizes, seed=0, families=40, tail=0.15):
         for t in stream:
             hsh.insert(t)
         hash_insert = time.perf_counter() - t0
-        hash_ops = sum(hsh.lookup_ops(p) for p in probes) / len(probes)
-        hash_prefix = len(hsh.table)      # a scan of the table, per query
 
-        trie = BatchDAWG(every=0)         # insertion only, never minimised
+        idx = PrefixIndex()
+        for t in stream:
+            idx.insert(t)
+        idx_nav = sum(idx.prefix_ops(c) for c in contexts) / len(contexts)
+
+        store = ExperienceStore(REPAIRS, width=SKETCH_WIDTH, depth=SKETCH_DEPTH)
+        t0 = time.perf_counter()
+        for i, t in enumerate(stream, 1):
+            store.insert(t, when=i)
+        store_insert = time.perf_counter() - t0
+        store_ops = sum(store.lookup_ops(p) for p in probes) / len(probes)
+        store_nav = sum(store.navigation_ops(c) for c in contexts) / len(contexts)
+        fixed = store.applied.footprint_bytes() + store.stats.footprint_bytes()
+
+        batch = ExperienceStore(REPAIRS, width=SKETCH_WIDTH, depth=SKETCH_DEPTH,
+                                batch_every=max(1, n // 10))
+        t0 = time.perf_counter()
+        for i, t in enumerate(stream, 1):
+            batch.insert(t, when=i)
+        batch.contexts.minimize()
+        batch_insert = time.perf_counter() - t0
+
+        # The same store with an unminimised trie for the contexts: the price of
+        # minimisation, everything else equal.
+        trie = BatchDAWG(every=0)
+        for c in {t[:-2] for t in stream}:
+            trie.insert(c)
+        trie_bytes = trie.footprint_bytes() + fixed
+
+        # The prefix table with the same fixed relations beside it: contexts as
+        # hash keys instead of automaton paths, everything else equal.
+        index_same = (sum(trace_bytes(k) for k in idx.index)
+                      + len(idx.index) * PER_EDGE + fixed)
+
+        # The earlier design: whole traces, correction and outcome included, in
+        # one automaton, with the same sketches.
+        whole = IncrementalDAWG()
         t0 = time.perf_counter()
         for t in stream:
-            trie.insert(t)
-        trie_insert = time.perf_counter() - t0
-        trie_ops = sum(dawg_lookup_ops(trie, p) for p in probes) / len(probes)
+            whole.insert(t)
+        whole_insert = time.perf_counter() - t0
+        whole_bytes = whole.footprint_bytes() + store.stats.footprint_bytes()
 
-        inc = IncrementalDAWG()
-        t0 = time.perf_counter()
-        for t in stream:
-            inc.insert(t)
-        inc_insert = time.perf_counter() - t0
-        inc_ops = sum(dawg_lookup_ops(inc, p) for p in probes) / len(probes)
-        inc_prefix = sum(dawg_prefix_ops(inc, p) for p in prefixes) / len(prefixes)
-
-        bat = BatchDAWG(every=max(1, n // 10))
-        t0 = time.perf_counter()
-        for t in stream:
-            bat.insert(t)
-        bat.minimize()
-        bat_insert = time.perf_counter() - t0
-
-        sz = inc.size()
-        dawg_bytes = inc.footprint_bytes()
+        sb = store.footprint_bytes()
+        sz = store.contexts.size()
         rows.append({
             "traces": n,
-            "distinct": len(set(stream)),
+            "distinct": len(distinct),
+            "contexts": len(idx.index),
+            "pairs": sum(len(v) for v in idx.index.values()),
             "states": sz["states"],
             "edges": sz["edges"],
-            "trie_states": trie.size()["states"],
+            "whole_states": whole.size()["states"],
             "baseline_bytes": base.footprint_bytes(),
             "hash_bytes": hsh.footprint_bytes(),
-            "trie_bytes": trie.footprint_bytes(),
-            "dawg_bytes": dawg_bytes,
-            "compression": round(base.footprint_bytes() / dawg_bytes, 1),
-            "compression_hash": round(hsh.footprint_bytes() / dawg_bytes, 2),
-            "compression_trie": round(trie.footprint_bytes() / dawg_bytes, 2),
+            "index_bytes": idx.footprint_bytes(),
+            "index_same_bytes": index_same,
+            "trie_bytes": trie_bytes,
+            "whole_bytes": whole_bytes,
+            "automaton_bytes": store.contexts.footprint_bytes(),
+            "fixed_bytes": fixed,
+            "dawg_bytes": sb,
+            "compression": round(base.footprint_bytes() / sb, 1),
+            "compression_hash": round(hsh.footprint_bytes() / sb, 2),
+            "compression_index": round(idx.footprint_bytes() / sb, 2),
+            "compression_index_same": round(index_same / sb, 2),
+            "compression_trie": round(trie_bytes / sb, 2),
+            "compression_whole": round(whole_bytes / sb, 2),
+            "bloom_fp": round(store.applied.fp_rate(), 6),
             "baseline_ops": round(base_ops, 1),
-            "hash_ops": round(hash_ops, 1),
-            "trie_ops": round(trie_ops, 1),
-            "dawg_ops": round(inc_ops, 1),
-            "hash_prefix_ops": hash_prefix,
-            "dawg_prefix_ops": round(inc_prefix, 1),
-            "incremental_traces_per_s": round(n / inc_insert),
-            "batch_traces_per_s": round(n / bat_insert),
-            "trie_traces_per_s": round(n / trie_insert),
+            "hash_ops": 1.0,
+            "dawg_ops": round(store_ops, 1),
+            "hash_prefix_ops": len(hsh.table),
+            "index_prefix_ops": round(idx_nav, 1),
+            "dawg_prefix_ops": round(store_nav, 1),
+            "incremental_traces_per_s": round(n / store_insert),
+            "batch_traces_per_s": round(n / batch_insert),
+            "whole_traces_per_s": round(n / whole_insert),
             "hash_traces_per_s": round(n / hash_insert),
-            "baseline_traces_per_s": round(n / base_insert),
         })
         r = rows[-1]
-        print(f"  n={n:>7}  distinct={r['distinct']:>5}  states={r['states']:>5}  "
-              f"mem: list x{r['compression']:>5}  trie x{r['compression_trie']:<5} "
-              f"hash x{r['compression_hash']:<5} | ops: list {r['baseline_ops']:>7.0f} "
-              f"hash {r['hash_ops']:>3.0f} trie {r['trie_ops']:>4.0f} ours {r['dawg_ops']:>4.0f} "
-              f"| prefix: hash {r['hash_prefix_ops']:>5} ours {r['dawg_prefix_ops']:>4.1f}")
+        print(f"  n={n:>7} distinct={r['distinct']:>6} contexts={r['contexts']:>5} "
+              f"states={r['states']:>5} | mem x list {r['compression']:>5} "
+              f"hash {r['compression_hash']:<5} index {r['compression_index']:<5} "
+              f"index+same {r['compression_index_same']:<5} trie {r['compression_trie']:<5} "
+              f"whole {r['compression_whole']:<5} | ops list {r['baseline_ops']:>7.0f} "
+              f"ours {r['dawg_ops']:>4.1f} | nav hash {r['hash_prefix_ops']:>6} "
+              f"index {r['index_prefix_ops']:>4.1f} ours {r['dawg_prefix_ops']:>4.1f} "
+              f"| {r['incremental_traces_per_s']}/s", flush=True)
     return rows
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--sizes", default="1000,5000,10000,50000,100000")
+    ap.add_argument("--sizes", default="1000,5000,10000,50000,200000")
     ap.add_argument("--families", type=int, default=40)
     ap.add_argument("--tail", type=float, default=0.15)
+    ap.add_argument("--fit", type=float, default=0.7)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--csv")
     a = ap.parse_args()
     sizes = [int(x) for x in a.sizes.split(",")]
-    print(f"families={a.families} tail={a.tail} seed={a.seed}")
-    rows = run(sizes, a.seed, a.families, a.tail)
+    print(f"families={a.families} tail={a.tail} fit={a.fit} seed={a.seed}")
+    rows = run(sizes, a.seed, a.families, a.tail, a.fit)
     if a.csv:
         with open(a.csv, "w", newline="") as fh:
             w = csv.DictWriter(fh, fieldnames=list(rows[0]))

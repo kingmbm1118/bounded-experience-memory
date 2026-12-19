@@ -21,18 +21,26 @@ list turns a cost that grows with volume into one that grows with diversity.
 
 ```
 tracegraph.py        the two constructions: IncrementalDAWG and BatchDAWG
-sketch.py            Count-Min statistics with a one-sided error bound
-test_tracegraph.py   fourteen property tests (language equality, minimality,
-                     totals, sketch one-sidedness, memory accounting)
+sketch.py            Count-Min statistics and a Bloom filter, both with
+                     one-sided error and a size fixed in advance
+store.py             the experience store: failure contexts in the automaton,
+                     the correction relation in the filter, counts in sketches
+test_tracegraph.py   seventeen property tests (language equality, minimality,
+                     register liveness, totals, sketch one-sidedness, filter
+                     completeness, memory accounting)
 
-bench.py             memory and retrieval against three baselines: a stored
-                     trace list, a hash table of distinct traces, and an
-                     unminimised trie
+bench.py             memory and operation cost against five baselines: a stored
+                     trace list, a hash table of distinct traces, a table keyed
+                     by failure context (with exact counters, and with the
+                     store's own filter and sketches), and an automaton over
+                     whole traces
 retrieval.py         does retrieval return the repair that works? precision@k
                      on a labelled workload, plus a sweep of the whole ranking
                      weight simplex
 complexity.py        insertion and lookup cost vs trace length and repo size
-ablation.py          workload diversity, deviation rate, minimisation schedule
+ablation.py          workload diversity, deviation rate, minimisation schedule,
+                     correction diversity
+hashing_defect.py    the correlated-row sketch defect, reproduced
 normalisation.py     what normalisation costs and what it buys
 figures.py           draws every figure from the CSVs
 
@@ -46,6 +54,8 @@ figures/             vector PDF and 300 dpi PNG
 ```bash
 python test_tracegraph.py          # correctness first
 python bench.py --csv results.csv
+python sketch_error.py --csv sketch_results.csv
+python hashing_defect.py
 python complexity.py
 python ablation.py
 python normalisation.py

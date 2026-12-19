@@ -20,6 +20,59 @@ def random_traces(n, alphabet=6, lo=3, hi=9, seed=0):
             for _ in range(n)]
 
 
+class RegisterHoldsOnlyLiveStates(unittest.TestCase):
+    """The register must not keep unreachable states alive.
+
+    An earlier version left a cloned state registered after its last parent
+    moved to the clone, so dead states accumulated and the memory actually held
+    grew with the number of insertions while the reachable automaton did not.
+    """
+
+    def test_register_matches_reachable(self):
+        for seed in (1, 2, 3):
+            d = IncrementalDAWG()
+            traces = random_traces(400, seed=seed)
+            for t in traces + traces[:200]:
+                d.insert(t)
+            live = {s.sid for s in d.reachable()}
+            reg = {s.sid for s in d.register.values()}
+            self.assertTrue(reg <= live, "register holds unreachable states")
+            self.assertEqual(len(reg), len(live) - 1,
+                             "every live state but the root is registered")
+            self.assertTrue(verify_language(d, traces))
+            self.assertTrue(verify_minimal(d))
+
+
+class StoreKeepsWhatItPromises(unittest.TestCase):
+    """The store is exact on contexts and one-sided on everything else."""
+
+    def test_contexts_exact_and_no_false_negatives(self):
+        from bench import REPAIRS, make_stream
+        from store import ExperienceStore
+        stream = make_stream(5000, seed=3)
+        s = ExperienceStore(REPAIRS)
+        applied = {}
+        for i, t in enumerate(stream, 1):
+            s.insert(t, when=i)
+            applied.setdefault(tuple(t[:-2]), set()).add(t[-2])
+        self.assertEqual(s.contexts.language(), set(applied))
+        self.assertTrue(verify_minimal(s.contexts))
+        for ctx, fixes in applied.items():
+            self.assertTrue(fixes <= set(s.candidates(ctx)),
+                            "a correction that was applied went missing")
+        self.assertEqual(s.candidates(("never", "seen")), [])
+
+    def test_fixed_parts_do_not_grow(self):
+        from bench import REPAIRS, make_stream
+        from store import ExperienceStore
+        s = ExperienceStore(REPAIRS)
+        fixed = s.applied.footprint_bytes() + s.stats.footprint_bytes()
+        for i, t in enumerate(make_stream(5000, seed=4), 1):
+            s.insert(t, when=i)
+        self.assertEqual(fixed,
+                         s.applied.footprint_bytes() + s.stats.footprint_bytes())
+
+
 class LanguagePreserved(unittest.TestCase):
     def _check(self, dawg, traces):
         for t in traces:

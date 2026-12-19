@@ -44,7 +44,7 @@ import os
 import random
 from typing import Dict, List, Sequence, Tuple
 
-from sketch import BoundedStats
+from sketch import BloomFilter, BoundedStats
 from tracegraph import IncrementalDAWG
 
 VOCAB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "real_vocab.json")
@@ -150,8 +150,11 @@ class Workload:
 class RankedStore:
     """The consolidated store plus the four scalars the score reads."""
 
-    def __init__(self, width: int = 4096, depth: int = 4, seed: int = 0):
+    def __init__(self, width: int = 2048, depth: int = 4, seed: int = 0):
+        # The automaton holds failure contexts only; which corrections followed
+        # a context is a Bloom filter beside it (see store.py for why).
         self.dawg = IncrementalDAWG()
+        self.applied = BloomFilter(seed=seed)
         self.stats = BoundedStats(width=width, depth=depth, seed=seed)
         # Context is read the same bounded way as everything else: the count of
         # the path extended by the context symbol, over the count of the path.
@@ -160,21 +163,22 @@ class RankedStore:
         self.cmax = 1
 
     def record(self, trace: Sequence[str], ok: bool, when: int, ctx: str) -> None:
-        self.dawg.insert(trace, ok=ok)
+        failure = tuple(trace[:-2])
+        if not self.dawg.accepts(failure):
+            self.dawg.insert(failure)
+        self.applied.add(failure + (trace[-2],))
         self.stats.record(trace, ok=ok, when=when)
         self.ctx.record(tuple(trace) + (ctx,), ok=ok, when=when)
         self.now = max(self.now, when)
         self.cmax = max(self.cmax, self.stats.get(trace)["count"])
 
     def candidates(self, prefix: Sequence[str]) -> List[str]:
-        """The corrections that followed this failure: the outgoing transitions
-        of the state the failure signature reaches."""
-        s = self.dawg.root
-        for sym in prefix:
-            s = s.trans.get(sym)
-            if s is None:
-                return []
-        return sorted(s.trans)
+        """The corrections that followed this failure: walk the context, then
+        ask the filter about each repair action."""
+        prefix = tuple(prefix)
+        if not self.dawg.accepts(prefix):
+            return []
+        return [r for r in REPAIRS if prefix + (r,) in self.applied]
 
     def _path(self, prefix: Sequence[str], repair: str) -> Tuple[str, ...]:
         return tuple(prefix) + (repair, "ok")
