@@ -13,7 +13,8 @@ import argparse
 import csv
 import time
 
-from bench import make_stream
+from bench import REPAIRS, SKETCH_DEPTH, SKETCH_WIDTH, make_stream
+from store import ExperienceStore
 from tracegraph import IncrementalDAWG
 
 
@@ -43,20 +44,23 @@ def cost_vs_length(lengths, per_length=2000, seed=0):
 def cost_vs_repository(total=200000, step=20000, seed=0, families=40):
     """Insertion and lookup cost as the repository grows."""
     stream = make_stream(total, seed=seed, families=families)
-    d = IncrementalDAWG()
+    store = ExperienceStore(REPAIRS, width=SKETCH_WIDTH, depth=SKETCH_DEPTH)
+    d = store.contexts
     rows = []
     probes = stream[:200]
     for start in range(0, total, step):
         chunk = stream[start:start + step]
         c0, p0, m0 = d.n_clones, d.n_register_probes, d.n_merges
         t0 = time.perf_counter()
-        for t in chunk:
-            d.insert(t)
+        for i, t in enumerate(chunk, start + 1):
+            store.insert(t, when=i)
         dt = time.perf_counter() - t0
 
+        # Lookup is the retrieval the layer serves: walk the context, then
+        # collect the corrections the filter reports for it.
         t1 = time.perf_counter()
         for p in probes:
-            d.accepts(p)
+            store.candidates(p[:-2])
         lookup = (time.perf_counter() - t1) / len(probes)
 
         sz = d.size()

@@ -17,19 +17,27 @@ import argparse
 import csv
 import time
 
-from bench import StoredTraces, make_stream
+from bench import (REPAIRS, SKETCH_DEPTH, SKETCH_WIDTH, PrefixIndex,
+                   StoredTraces, make_stream)
+from store import ExperienceStore
 from tracegraph import BatchDAWG, IncrementalDAWG
+
+
+def build(stream, **kw):
+    s = ExperienceStore(REPAIRS, width=SKETCH_WIDTH, depth=SKETCH_DEPTH, **kw)
+    for i, t in enumerate(stream, 1):
+        s.insert(t, when=i)
+    return s
 
 
 def sweep_diversity(values, n, tail, seed):
     rows = []
     for f in values:
         stream = make_stream(n, seed=seed, families=f, tail=tail)
-        d, base = IncrementalDAWG(), StoredTraces()
+        d, base = build(stream), StoredTraces()
         for t in stream:
-            d.insert(t)
             base.insert(t)
-        sz = d.size()
+        sz = d.contexts.size()
         rows.append({"families": f, "distinct": len(set(stream)),
                      "states": sz["states"], "edges": sz["edges"],
                      "compression": round(base.footprint_bytes()
@@ -44,11 +52,10 @@ def sweep_deviation(values, n, families, seed):
     rows = []
     for tail in values:
         stream = make_stream(n, seed=seed, families=families, tail=tail)
-        d, base = IncrementalDAWG(), StoredTraces()
+        d, base = build(stream), StoredTraces()
         for t in stream:
-            d.insert(t)
             base.insert(t)
-        sz = d.size()
+        sz = d.contexts.size()
         rows.append({"tail": tail, "distinct": len(set(stream)),
                      "states": sz["states"],
                      "compression": round(base.footprint_bytes()
@@ -64,11 +71,13 @@ def sweep_schedule(values, n, families, tail, seed):
     rows = []
     for every in values:
         stream = make_stream(n, seed=seed, families=families, tail=tail)
-        d = BatchDAWG(every=every) if every else BatchDAWG(every=0)
+        s = ExperienceStore(REPAIRS, width=SKETCH_WIDTH, depth=SKETCH_DEPTH,
+                            batch_every=every)
+        d = s.contexts
         peak = 0
         t0 = time.perf_counter()
         for i, t in enumerate(stream, 1):
-            d.insert(t)
+            s.insert(t, when=i)
             if i % max(1, n // 20) == 0:
                 peak = max(peak, d.size()["states"])
         dt = time.perf_counter() - t0
@@ -79,6 +88,33 @@ def sweep_schedule(values, n, families, tail, seed):
         print(f"  minimise every {str(every or 'never'):>6}  "
               f"{r['traces_per_s']:>7}/s  peak={r['peak_states']:>6}  "
               f"final={r['final_states']:>5}")
+    return rows
+
+
+def sweep_fit(values, n, families, tail, seed):
+    """Correction diversity: how often a run applies a repair other than the
+    routine's own. The store keeps corrections out of the automaton; the
+    whole-trace automaton keeps them in. This is where the two part ways."""
+    rows = []
+    for fit in values:
+        stream = make_stream(n, seed=seed, families=families, tail=tail, fit=fit)
+        s = build(stream)
+        whole = IncrementalDAWG()
+        idx = PrefixIndex()
+        for t in stream:
+            whole.insert(t)
+            idx.insert(t)
+        sb = s.footprint_bytes()
+        whole_b = whole.footprint_bytes() + s.stats.footprint_bytes()
+        rows.append({"deviate": round(1 - fit, 2), "distinct": len(set(stream)),
+                     "states": s.contexts.size()["states"],
+                     "whole_states": whole.size()["states"],
+                     "store_kib": round(sb / 1024),
+                     "whole_kib": round(whole_b / 1024),
+                     "index_kib": round(idx.footprint_bytes() / 1024),
+                     "index_vs_store": round(idx.footprint_bytes() / sb, 2),
+                     "index_vs_whole": round(idx.footprint_bytes() / whole_b, 2)})
+        print("  ", rows[-1], flush=True)
     return rows
 
 
@@ -94,8 +130,11 @@ def main():
     dev = sweep_deviation([0.0, 0.05, 0.15, 0.30, 0.50], a.n, 40, a.seed)
     print("\nminimisation schedule, n=%d" % a.n)
     sch = sweep_schedule([100, 1000, 5000, 0], a.n, 40, 0.15, a.seed)
+    print("\ncorrection diversity, n=50000")
+    fit = sweep_fit([1.0, 0.95, 0.9, 0.7, 0.5], 50000, 40, 0.15, a.seed)
 
-    for name, rows in (("diversity", div), ("deviation", dev), ("schedule", sch)):
+    for name, rows in (("diversity", div), ("deviation", dev), ("schedule", sch),
+                       ("corrections", fit)):
         p = f"ablation_{name}.csv"
         with open(p, "w", newline="") as fh:
             w = csv.DictWriter(fh, fieldnames=list(rows[0]))

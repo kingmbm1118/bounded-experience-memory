@@ -80,8 +80,12 @@ def measure(stream, level_name, fn):
     groups = {}
     for body, sig, inst, repair in stream:
         key = fn(sig, inst)
-        trace = tuple(body) + ("fail:" + key, "repair:" + repair, "ok")
-        dawg.insert(trace)
+        # The automaton holds failure contexts (see store.py); the correction
+        # and outcome go to the filter and the sketches, which do not change
+        # with the normalisation level.
+        context = tuple(body) + ("fail:" + key,)
+        if not dawg.accepts(context):
+            dawg.insert(context)
         groups.setdefault(key, []).append(sig)
 
     # purity: share of traces whose signature agrees with the majority

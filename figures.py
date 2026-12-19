@@ -59,16 +59,18 @@ FOURTH = "#CC79A7"
 
 
 def fig_memory(rows):
-    fig, ax = plt.subplots(figsize=(5.4, 3.2))
+    fig, ax = plt.subplots(figsize=(5.4, 3.3))
     x = [r["traces"] for r in rows]
     ax.plot(x, [r["baseline_bytes"] / 1024 for r in rows], "-o", color=BASELINE,
             lw=2, ms=5, label="Stored traces (list)")
-    ax.plot(x, [r["trie_bytes"] / 1024 for r in rows], "-^", color=THIRD,
-            lw=2, ms=5, label="Unminimised trie")
     ax.plot(x, [r["hash_bytes"] / 1024 for r in rows], "-D", color=FOURTH,
             lw=2, ms=4, label="Hash table of distinct traces")
+    ax.plot(x, [r["index_bytes"] / 1024 for r in rows], "-v", color=THIRD,
+            lw=2, ms=5, label="Table keyed by failure context")
+    ax.plot(x, [r["whole_bytes"] / 1024 for r in rows], ":^", color=MUTED,
+            lw=2, ms=5, label="Whole-trace automaton")
     ax.plot(x, [r["dawg_bytes"] / 1024 for r in rows], "-s", color=PROPOSED,
-            lw=2.4, ms=6, label="Consolidated automaton")
+            lw=2.4, ms=6, label="Experience store")
     ax.set_xscale("log")
     ax.set_yscale("log")
     ax.set_xlabel("Traces observed")
@@ -77,9 +79,8 @@ def fig_memory(rows):
     ax.legend(loc="upper left", fontsize=7.5)
     last = rows[-1]
     ax.text(0.98, 0.04,
-            f"at {int(last['traces']):,} traces: ×{last['compression']:.0f} vs list, "
-            f"×{last['compression_trie']:.1f} vs trie, "
-            f"×{last['compression_hash']:.1f} vs hash",
+            f"at {int(last['traces']):,} traces: ×{last['compression_hash']:.1f} vs hash, "
+            f"×{last['compression_index']:.1f} vs context table",
             transform=ax.transAxes, ha="right", va="bottom",
             color=PROPOSED, fontsize=7.5)
     save(fig, "memory_scaling")
@@ -90,14 +91,10 @@ def fig_retrieval(rows):
     x = [r["traces"] for r in rows]
     ax.plot(x, [r["baseline_ops"] for r in rows], "-o", color=BASELINE, lw=2,
             ms=5, label="Scan over stored traces")
-    # The trie walks exactly the same |t| transitions, so its line sits under
-    # the automaton's; drawn wider and dashed so both stay visible.
-    ax.plot(x, [r["trie_ops"] for r in rows], "--^", color=THIRD, lw=3.5, ms=9,
-            alpha=0.9, label="Walk over the trie")
     ax.plot(x, [r["hash_ops"] for r in rows], "-D", color=FOURTH, lw=2, ms=4,
             label="Hash probe")
     ax.plot(x, [r["dawg_ops"] for r in rows], "-s", color=PROPOSED, lw=2.4,
-            ms=6, label="Walk over the automaton")
+            ms=6, label="Store: walk, filter, sketch")
     ax.set_xscale("log")
     ax.set_yscale("log")
     ax.set_xlabel("Traces observed")
@@ -108,8 +105,10 @@ def fig_retrieval(rows):
 
     ax2.plot(x, [r["hash_prefix_ops"] for r in rows], "-D", color=FOURTH, lw=2,
              ms=4, label="Hash table: scan every key")
+    ax2.plot(x, [r["index_prefix_ops"] for r in rows], "-v", color=THIRD, lw=2,
+             ms=5, label="Context table: probe, read list")
     ax2.plot(x, [r["dawg_prefix_ops"] for r in rows], "-s", color=PROPOSED,
-             lw=2.4, ms=6, label="Automaton: walk and read the fan-out")
+             lw=2.4, ms=6, label="Store: walk, query filter")
     ax2.set_xscale("log")
     ax2.set_yscale("log")
     ax2.set_xlabel("Traces observed")
@@ -190,27 +189,31 @@ def fig_insert(rows):
     save(fig, "operation_cost")
 
 
-def fig_ablation(div, sch):
+def fig_ablation(div, corr):
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.2, 2.9))
 
     ax1.plot([r["families"] for r in div], [r["compression"] for r in div],
              "-o", color=PROPOSED, lw=2, ms=5)
     ax1.set_xscale("log", base=2)
     ax1.set_xlabel("Routine families in the workload")
-    ax1.set_ylabel("Compression ratio")
+    ax1.set_ylabel("Compression vs stored traces")
     ax1.grid(True, which="both", ls="--", alpha=0.5)
     ax1.set_title("Store tracks diversity", fontsize=9, color=MUTED)
 
-    x = [r["every"] for r in sch]
-    ax2.plot(x, [r["traces_per_s"] / 1000 for r in sch], "-o", color=BASELINE,
-             lw=2, ms=5, label="Throughput (k/s)")
-    ax2.plot(x, [r["peak_states"] / 100 for r in sch], "-s", color=PROPOSED,
-             lw=2, ms=5, label="Peak states (hundreds)")
-    ax2.set_xscale("log")
-    ax2.set_xlabel("Traces between minimisations")
-    ax2.grid(True, which="both", ls="--", alpha=0.5)
-    ax2.legend(loc="upper left", fontsize=8)
-    ax2.set_title("Schedule trades speed for memory", fontsize=9, color=MUTED)
+    x = [100 * r["deviate"] for r in corr]
+    ax2.plot(x, [r["whole_kib"] for r in corr], ":^", color=MUTED, lw=2, ms=5,
+             label="Whole-trace automaton")
+    ax2.plot(x, [r["index_kib"] for r in corr], "-v", color=THIRD, lw=2, ms=5,
+             label="Context table")
+    ax2.plot(x, [r["store_kib"] for r in corr], "-s", color=PROPOSED, lw=2.4,
+             ms=6, label="Experience store")
+    ax2.set_xlabel("Runs applying a non-routine correction (%)")
+    ax2.set_ylabel("Memory held (KiB)")
+    ax2.set_ylim(0, max(r["whole_kib"] for r in corr) * 1.15)
+    ax2.grid(True, ls="--", alpha=0.5)
+    ax2.legend(loc="upper left", fontsize=7.5)
+    ax2.set_title("Corrections kept out of the automaton", fontsize=9,
+                  color=MUTED)
 
     fig.tight_layout()
     save(fig, "ablation")
@@ -245,7 +248,7 @@ def main():
     fig_retrieval(read("results.csv"))
     fig_sketch(read("sketch_results.csv"))
     fig_insert(read("complexity_repository.csv"))
-    fig_ablation(read("ablation_diversity.csv"), read("ablation_schedule.csv"))
+    fig_ablation(read("ablation_diversity.csv"), read("ablation_corrections.csv"))
     fig_normalisation(read("normalisation.csv"))
     fig_quality(read("retrieval_curve.csv"), read("retrieval_simplex.csv"),
                 read("retrieval_quality.csv"))
